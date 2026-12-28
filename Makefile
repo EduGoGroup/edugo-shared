@@ -4,7 +4,7 @@
 MODULE_NAME = github.com/EduGoGroup/edugo-shared
 
 # Versiones fijadas del toolchain de CI (deben coincidir con .github/workflows/ci.yml)
-GO_VERSION   := 1.27.4
+GO_VERSION   := 1.27.5
 LINT_VERSION := v2.14.0
 GOVULNCHECK_VERSION := v1.9.0
 

@@ -4,6 +4,15 @@ Todos los cambios relevantes de `github.com/EduGoGroup/edugo-shared/common` se r
 
 ## [Unreleased]
 
+### Added
+
+- Quince permisos del MVP-06 (AR-06.3) en `types/enum/permission.go` y `AllPermissions`. Una constante no da acceso a nadie: lo da el grant, que entra con la ficha de cada ruta.
+  - `content.materials_student.read` y `.download`: los temas del alumno, aparte de los del docente.
+  - `content.materials.assign`.
+  - `academic.school_settings.read` y `.update`.
+  - `content.books.read`, `.create`, `.update`, `.delete`, `.download` y `.share`.
+  - `content.book_sections.read`, `.create`, `.update` y `.delete`.
+
 ## [0.900.6] - 2026-11-14
 
 ### Changed

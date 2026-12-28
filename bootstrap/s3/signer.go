@@ -14,7 +14,7 @@ const acceptEncodingHeader = "Accept-Encoding"
 
 // unsignedAcceptEncoding firma la petición sin Accept-Encoding y la envía con ella.
 //
-// El SDK firma todas las cabeceras de la petición, también esa. Google Cloud Storage la cambia antes de
+// El SDK firma casi todas las cabeceras de la petición, también esa. Google Cloud Storage la cambia antes de
 // comprobar la firma y contesta 403 (SignatureDoesNotMatch) a HeadBucket y a DeleteObject.
 //
 // Vale para cualquier almacén S3: SigV4 solo obliga a firmar Host y las X-Amz-*, y el almacén comprueba las
@@ -25,7 +25,7 @@ type unsignedAcceptEncoding struct {
 
 // SignHTTP implementa s3.HTTPSignerV4.
 func (u unsignedAcceptEncoding) SignHTTP(ctx context.Context, creds aws.Credentials, r *http.Request, payloadHash, service, region string, at time.Time, optFns ...func(*v4.SignerOptions)) error {
-	// Se repone también si la firma falla: un reintento vuelve a firmar esta misma petición.
+	// Se repone también si la firma falla: la petición sale de aquí como entró.
 	if values, ok := r.Header[acceptEncodingHeader]; ok {
 		r.Header.Del(acceptEncodingHeader)
 		defer func() { r.Header[acceptEncodingHeader] = values }()

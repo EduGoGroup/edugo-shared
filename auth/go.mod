@@ -1,6 +1,6 @@
 module github.com/EduGoGroup/edugo-shared/auth
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/EduGoGroup/edugo-shared/common v0.900.6

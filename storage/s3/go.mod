@@ -1,6 +1,6 @@
 module github.com/EduGoGroup/edugo-shared/storage/s3
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/EduGoGroup/edugo-shared/storage v0.900.0

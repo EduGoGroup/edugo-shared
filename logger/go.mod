@@ -1,6 +1,6 @@
 module github.com/EduGoGroup/edugo-shared/logger
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/sirupsen/logrus v1.10.2

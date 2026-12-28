@@ -4,6 +4,12 @@ Todos los cambios relevantes de `github.com/EduGoGroup/edugo-shared/bootstrap/s3
 
 ## [Unreleased]
 
+### Fixed
+- `CreateClient` firma las peticiones sin la cabecera `Accept-Encoding`, que se sigue enviando. Google Cloud Storage la cambia antes de comprobar la firma y respondía 403 a `HeadBucket` y a `DeleteObject`. Con R2 y MinIO no cambia nada, y las URL prefirmadas tampoco. Sin cambios de API (AR-06.0).
+
+### Added
+- Primeras pruebas del módulo: un S3 en memoria que recalcula la firma SigV4 de cada petición.
+
 ## [0.900.0] - 2026-11-14
 
 ### Changed

@@ -38,7 +38,10 @@ func (f *Factory) CreateClient(ctx context.Context, cfg bootstrap.S3Config) (*s3
 		return nil, fmt.Errorf("bootstrap/s3: load AWS config: %w", err)
 	}
 
-	s3Opts := []func(*s3.Options){}
+	s3Opts := []func(*s3.Options){
+		// Google Cloud Storage cambia Accept-Encoding por el camino: si va firmada, contesta 403.
+		func(o *s3.Options) { o.HTTPSignerV4 = unsignedAcceptEncoding{next: o.HTTPSignerV4} },
+	}
 	if cfg.Endpoint != "" {
 		s3Opts = append(s3Opts, func(o *s3.Options) {
 			o.BaseEndpoint = aws.String(cfg.Endpoint)

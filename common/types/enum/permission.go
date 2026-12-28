@@ -216,6 +216,12 @@ const (
 	PermissionAttendanceUpdate Permission = "academic.attendance.update"
 )
 
+// academic.school_settings
+const (
+	PermissionSchoolSettingsRead   Permission = "academic.school_settings.read"
+	PermissionSchoolSettingsUpdate Permission = "academic.school_settings.update"
+)
+
 // academic.announcements
 const (
 	PermissionAnnouncementsCreate Permission = "academic.announcements.create"
@@ -233,6 +239,35 @@ const (
 	PermissionMaterialsPublish  Permission = "content.materials.publish"
 	PermissionMaterialsDownload Permission = "content.materials.download"
 	PermissionMaterialsUpload   Permission = "content.materials.upload"
+	PermissionMaterialsAssign   Permission = "content.materials.assign"
+)
+
+// content.materials_student
+//
+// Los temas asignados al alumno (MVP-06, AR-06.3). Van aparte de
+// content.materials, que es del docente: con un permiso compartido, el menú
+// enseñaría a cada uno lo del otro.
+const (
+	PermissionMaterialsStudentRead     Permission = "content.materials_student.read"
+	PermissionMaterialsStudentDownload Permission = "content.materials_student.download"
+)
+
+// content.books
+const (
+	PermissionBooksRead     Permission = "content.books.read"
+	PermissionBooksCreate   Permission = "content.books.create"
+	PermissionBooksUpdate   Permission = "content.books.update"
+	PermissionBooksDelete   Permission = "content.books.delete"
+	PermissionBooksDownload Permission = "content.books.download"
+	PermissionBooksShare    Permission = "content.books.share"
+)
+
+// content.book_sections
+const (
+	PermissionBookSectionsRead   Permission = "content.book_sections.read"
+	PermissionBookSectionsCreate Permission = "content.book_sections.create"
+	PermissionBookSectionsUpdate Permission = "content.book_sections.update"
+	PermissionBookSectionsDelete Permission = "content.book_sections.delete"
 )
 
 // content.assessments
@@ -403,6 +438,9 @@ var AllPermissions = map[Permission]bool{
 	PermissionAttendanceCreate: true,
 	PermissionAttendanceRead:   true,
 	PermissionAttendanceUpdate: true,
+	// academic.school_settings
+	PermissionSchoolSettingsRead:   true,
+	PermissionSchoolSettingsUpdate: true,
 	// academic.announcements
 	PermissionAnnouncementsCreate: true,
 	PermissionAnnouncementsRead:   true,
@@ -416,6 +454,22 @@ var AllPermissions = map[Permission]bool{
 	PermissionMaterialsPublish:  true,
 	PermissionMaterialsDownload: true,
 	PermissionMaterialsUpload:   true,
+	PermissionMaterialsAssign:   true,
+	// content.materials_student
+	PermissionMaterialsStudentRead:     true,
+	PermissionMaterialsStudentDownload: true,
+	// content.books
+	PermissionBooksRead:     true,
+	PermissionBooksCreate:   true,
+	PermissionBooksUpdate:   true,
+	PermissionBooksDelete:   true,
+	PermissionBooksDownload: true,
+	PermissionBooksShare:    true,
+	// content.book_sections
+	PermissionBookSectionsRead:   true,
+	PermissionBookSectionsCreate: true,
+	PermissionBookSectionsUpdate: true,
+	PermissionBookSectionsDelete: true,
 	// content.assessments
 	PermissionAssessmentsCreate:      true,
 	PermissionAssessmentsRead:        true,

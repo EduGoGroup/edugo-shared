@@ -4,6 +4,8 @@ Todos los cambios relevantes de `github.com/EduGoGroup/edugo-shared/common` se r
 
 ## [Unreleased]
 
+## [0.900.7] - 2026-12-28
+
 ### Added
 
 - Quince permisos del MVP-06 (AR-06.3) en `types/enum/permission.go` y `AllPermissions`. Una constante no da acceso a nadie: lo da el grant, que entra con la ficha de cada ruta.

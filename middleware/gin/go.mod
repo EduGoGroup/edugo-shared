@@ -1,6 +1,6 @@
 module github.com/EduGoGroup/edugo-shared/middleware/gin
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/EduGoGroup/edugo-shared/audit v0.900.1

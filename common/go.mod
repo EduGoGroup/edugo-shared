@@ -1,6 +1,6 @@
 module github.com/EduGoGroup/edugo-shared/common
 
-go 1.27.4
+go 1.27.5
 
 // Módulo common: dependencias mínimas
 // Solo google/uuid (librería estándar ligera)

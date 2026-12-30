@@ -6,6 +6,12 @@ Todos los cambios relevantes de `github.com/EduGoGroup/edugo-shared/messaging/ra
 
 ## [0.900.3] - 2026-12-30
 
+### Fixed
+- `Connection.reconnectLoop`: ya no termina la vigilancia para siempre si la conexión cae entre
+  `conn.IsClosed()` y `conn.NotifyClose` (cuando la librería cierra el canal de aviso sin error, `!ok`).
+  El bucle solo sale cuando alguien llamó a `Close()` o al agotarse `MaxAttempts`, sin dejar la goroutine
+  viva tras `Close()`.
+
 ### Added
 - `Lane`, `EduGoLanes()` y `(*Connection).EnsureLanes(lanes []Lane) error` en `lanes.go`: lista única de
   los cuatro carriles compartidos (`review`, `prep`, `material`, `section_text`) con declaración idempotente

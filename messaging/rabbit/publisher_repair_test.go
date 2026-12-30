@@ -94,7 +94,7 @@ func (e logEntry) text() string {
 	b.WriteString(e.msg)
 	for _, a := range e.args {
 		b.WriteByte(' ')
-		b.WriteString(fmt.Sprint(a))
+		_, _ = fmt.Fprint(&b, a) //nolint:errcheck // strings.Builder nunca devuelve error
 	}
 	return b.String()
 }

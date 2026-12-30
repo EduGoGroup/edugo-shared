@@ -1,5 +1,6 @@
 //go:build integration
 
+//nolint:errcheck // Tests: errores de Close() en cleanup se ignoran intencionalmente
 package rabbit
 
 import (
@@ -223,7 +224,7 @@ func formatLogArgs(msg string, args ...any) string {
 	b.WriteString(msg)
 	for _, a := range args {
 		b.WriteByte(' ')
-		b.WriteString(fmt.Sprint(a))
+		_, _ = fmt.Fprint(&b, a)
 	}
 	return b.String()
 }

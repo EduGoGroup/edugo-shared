@@ -4,6 +4,7 @@ package rabbit
 
 import (
 	"context"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +33,10 @@ func TestPublisherRepairIntegration_DeletedExchangeReopensWithoutReconnect(t *te
 	cleanupEduGoLanes(t, container)
 	t.Cleanup(func() { cleanupEduGoLanes(t, container) })
 
+	parsedURL, err := url.Parse(connectionString)
+	require.NoError(t, err)
+	brokerPassword, _ := parsedURL.User.Password()
+
 	conn, err := ConnectWithReconnect(connectionString, DefaultReconnectConfig())
 	require.NoError(t, err)
 	defer func() { _ = conn.Close() }()
@@ -40,16 +45,8 @@ func TestPublisherRepairIntegration_DeletedExchangeReopensWithoutReconnect(t *te
 	var logs []string
 	conn.SetLogger(func(msg string, args ...any) {
 		logMu.Lock()
-		defer logMu.Unlock()
-		var b strings.Builder
-		b.WriteString(msg)
-		for _, a := range args {
-			b.WriteByte(' ')
-			if s, ok := a.(string); ok {
-				b.WriteString(s)
-			}
-		}
-		logs = append(logs, b.String())
+		logs = append(logs, formatLogArgs(msg, args...))
+		logMu.Unlock()
 	})
 
 	lanes := EduGoLanes()
@@ -66,22 +63,27 @@ func TestPublisherRepairIntegration_DeletedExchangeReopensWithoutReconnect(t *te
 	pub := NewPublisher(conn)
 	defer func() { _ = pub.Close() }()
 
+	const bodyMarker = "cuerpo-confidencial-no-loguear-19f"
 	ctx := context.Background()
 	// Primer mensaje: provoca el 404 y se pierde.
-	require.NoError(t, pub.Publish(ctx, target.Exchange, target.RoutingKey, laneProbePayload{Lane: target.Name, Seq: 1}))
+	require.NoError(t, pub.Publish(ctx, target.Exchange, target.RoutingKey, laneProbePayload{
+		Lane:   target.Name,
+		Seq:    1,
+		Marker: bodyMarker,
+	}))
 
 	closeErr := waitOnCloseCh(t, closeCh)
 	assert.Equal(t, 404, closeErr.Code)
 
 	// Segundo mensaje: debe reabrir el canal, redeclarar y llegar una sola vez sin reconectar.
-	want := laneProbePayload{Lane: target.Name, Seq: 2}
+	want := laneProbePayload{Lane: target.Name, Seq: 2, Marker: bodyMarker}
 	require.NoError(t, pub.Publish(ctx, target.Exchange, target.RoutingKey, want))
 
 	assert.Same(t, rawConnBefore, conn.GetConnection(), "la conexion AMQP debe ser la misma (sin reconexion)")
 	assert.NotSame(t, chBefore, conn.GetChannel(), "el canal de publicacion debe haberse reabierto")
 	assert.False(t, conn.GetChannel().IsClosed())
 
-	waitForQueueMessages(t, container, target.Queue, 1, laneTestTimeout)
+	waitForAtLeastOneMessage(t, container, target.Queue)
 	consumeExactPayload(t, container, target.Queue, want)
 
 	logMu.Lock()
@@ -89,6 +91,11 @@ func TestPublisherRepairIntegration_DeletedExchangeReopensWithoutReconnect(t *te
 	logMu.Unlock()
 	assert.Contains(t, joined, "canal RabbitMQ reabierto")
 	assert.NotContains(t, joined, connectionString)
+	assert.NotContains(t, joined, parsedURL.Host)
+	if brokerPassword != "" {
+		assert.NotContains(t, joined, brokerPassword)
+	}
+	assert.NotContains(t, joined, bodyMarker)
 }
 
 func TestPublisherRepairIntegration_InitialDeclareFailed_NextPublishRecovers(t *testing.T) {
@@ -128,7 +135,7 @@ func TestPublisherRepairIntegration_InitialDeclareFailed_NextPublishRecovers(t *
 	want := laneProbePayload{Lane: target.Name, Seq: 2}
 	require.NoError(t, pub.Publish(ctx, target.Exchange, target.RoutingKey, want))
 
-	waitForQueueMessages(t, container, target.Queue, 1, laneTestTimeout)
+	waitForAtLeastOneMessage(t, container, target.Queue)
 	consumeExactPayload(t, container, target.Queue, want)
 }
 
@@ -168,6 +175,6 @@ func TestPublisherRepairIntegration_UnknownExchangeErrorsAndKnownExchangeStillWo
 	want := laneProbePayload{Lane: target.Name, Seq: 3}
 	require.NoError(t, pub.Publish(ctx, target.Exchange, target.RoutingKey, want))
 
-	waitForQueueMessages(t, container, target.Queue, 1, laneTestTimeout)
+	waitForAtLeastOneMessage(t, container, target.Queue)
 	consumeExactPayload(t, container, target.Queue, want)
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -68,6 +69,13 @@ func (f *fakePublishChannel) IsClosed() bool {
 	return f.closed
 }
 
+func (f *fakePublishChannel) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	return nil
+}
+
 func (f *fakePublishChannel) stats() (calls int, delivered []recordedPublish) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -79,6 +87,16 @@ func (f *fakePublishChannel) stats() (calls int, delivered []recordedPublish) {
 type logEntry struct {
 	msg  string
 	args []any
+}
+
+func (e logEntry) text() string {
+	var b strings.Builder
+	b.WriteString(e.msg)
+	for _, a := range e.args {
+		b.WriteByte(' ')
+		b.WriteString(fmt.Sprint(a))
+	}
+	return b.String()
 }
 
 type repairTestHarness struct {
@@ -93,7 +111,7 @@ type repairTestHarness struct {
 
 func newRepairTestHarness(
 	reconnectEnabled bool,
-	initialCh amqpChannel,
+	initialCh publishChannel,
 	ops *channelRepairOps,
 ) *repairTestHarness {
 	h := &repairTestHarness{}
@@ -101,7 +119,7 @@ func newRepairTestHarness(
 		reconnectCfg: ReconnectConfig{Enabled: reconnectEnabled},
 		closeCh:      make(chan struct{}),
 		lanes:        EduGoLanes(),
-		pubCh:        initialCh,
+		channel:      initialCh,
 		repairOps:    ops,
 	}
 	conn.SetLogger(func(msg string, args ...any) {
@@ -133,7 +151,7 @@ func TestPublisherRepair_ClosedChannelAliveConn_RepairsOnceAndDeliversOnce(t *te
 			h.redeclareCalls.Add(1)
 			return nil
 		},
-		openChannel: func() (amqpChannel, error) {
+		openChannel: func() (publishChannel, error) {
 			h.openCalls.Add(1)
 			return repairedCh, nil
 		},
@@ -144,7 +162,7 @@ func TestPublisherRepair_ClosedChannelAliveConn_RepairsOnceAndDeliversOnce(t *te
 		},
 	})
 
-	payload := map[string]string{"id": "msg-1"}
+	payload := map[string]string{"id": "msg-1", "marker": "body-never-logged-19f"}
 	err := h.pub.Publish(context.Background(), "edugo.materials", "section.text_requested", payload)
 	require.NoError(t, err)
 
@@ -168,7 +186,11 @@ func TestPublisherRepair_ClosedChannelAliveConn_RepairsOnceAndDeliversOnce(t *te
 
 	logs := h.snapshotLogs()
 	require.NotEmpty(t, logs)
-	assert.Contains(t, logs[0].msg, "canal RabbitMQ reabierto")
+	line := logs[0].text()
+	assert.Contains(t, line, "canal RabbitMQ reabierto")
+	assert.Contains(t, line, "edugo.materials")
+	assert.Contains(t, line, "section.text_requested")
+	assert.NotContains(t, line, "body-never-logged-19f")
 }
 
 func TestPublisherRepair_RetryFails_TwoAttemptsMaxAndContractError(t *testing.T) {
@@ -183,7 +205,7 @@ func TestPublisherRepair_RetryFails_TwoAttemptsMaxAndContractError(t *testing.T)
 			h.redeclareCalls.Add(1)
 			return nil
 		},
-		openChannel: func() (amqpChannel, error) {
+		openChannel: func() (publishChannel, error) {
 			h.openCalls.Add(1)
 			return repairedCh, nil
 		},
@@ -219,7 +241,7 @@ func TestPublisherRepair_MissingExchangeAfterRepair_NoSecondPublish(t *testing.T
 			h.redeclareCalls.Add(1)
 			return nil
 		},
-		openChannel: func() (amqpChannel, error) {
+		openChannel: func() (publishChannel, error) {
 			h.openCalls.Add(1)
 			return repairedCh, nil
 		},
@@ -229,7 +251,7 @@ func TestPublisherRepair_MissingExchangeAfterRepair_NoSecondPublish(t *testing.T
 		},
 	})
 
-	err := h.pub.Publish(context.Background(), "missing.ex", "rk", map[string]string{"id": "msg-3"})
+	err := h.pub.Publish(context.Background(), "missing.ex", "rk.missing", map[string]string{"id": "msg-3"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to publish message")
 	assert.Contains(t, err.Error(), "NOT_FOUND")
@@ -241,19 +263,23 @@ func TestPublisherRepair_MissingExchangeAfterRepair_NoSecondPublish(t *testing.T
 	assert.Equal(t, 0, newCalls, "no debe haber segundo envio si falta el exchange")
 	assert.Empty(t, newDelivered)
 
-	// Debe haberse anotado tanto la reapertura del canal como el fallo por exchange ausente.
+	// Debe haberse anotado tanto la reapertura del canal como el fallo con exchange, clave y causa.
 	logs := h.snapshotLogs()
-	var sawReopen, sawFailure bool
+	var sawReopen, sawFailureWithDetails bool
 	for _, entry := range logs {
+		text := entry.text()
 		if entry.msg == "canal RabbitMQ reabierto" {
 			sawReopen = true
+			continue
 		}
-		if entry.msg != "canal RabbitMQ reabierto" {
-			sawFailure = true
+		if strings.Contains(text, "missing.ex") &&
+			strings.Contains(text, "rk.missing") &&
+			strings.Contains(text, "NOT_FOUND") {
+			sawFailureWithDetails = true
 		}
 	}
 	assert.True(t, sawReopen, "debe anotar 'canal RabbitMQ reabierto' al instalar el canal nuevo")
-	assert.True(t, sawFailure, "debe anotar tambien el fallo de exchange ausente")
+	assert.True(t, sawFailureWithDetails, "el log de fallo debe incluir intercambio, clave y causa")
 }
 
 func TestPublisherRepair_OpenChannelFails_NoSecondPublish(t *testing.T) {
@@ -267,7 +293,7 @@ func TestPublisherRepair_OpenChannelFails_NoSecondPublish(t *testing.T) {
 			h.redeclareCalls.Add(1)
 			return nil
 		},
-		openChannel: func() (amqpChannel, error) {
+		openChannel: func() (publishChannel, error) {
 			h.openCalls.Add(1)
 			return nil, openErr
 		},
@@ -287,7 +313,19 @@ func TestPublisherRepair_OpenChannelFails_NoSecondPublish(t *testing.T) {
 	assert.Equal(t, 1, calls)
 	assert.Empty(t, delivered)
 	assert.Equal(t, int32(0), h.checkCalls.Load())
-	assert.NotEmpty(t, h.snapshotLogs())
+
+	logs := h.snapshotLogs()
+	require.NotEmpty(t, logs)
+	var sawOpenErr bool
+	for _, entry := range logs {
+		text := entry.text()
+		if strings.Contains(text, "edugo.materials") &&
+			strings.Contains(text, "section.text_requested") &&
+			strings.Contains(text, openErr.Error()) {
+			sawOpenErr = true
+		}
+	}
+	assert.True(t, sawOpenErr, "el log de fallo al reabrir debe incluir intercambio, clave y causa")
 }
 
 func TestPublisherRepair_NoRepairOnConnClosedCtxOtherErrorOrDisabled(t *testing.T) {
@@ -340,7 +378,7 @@ func TestPublisherRepair_NoRepairOnConnClosedCtxOtherErrorOrDisabled(t *testing.
 					h.redeclareCalls.Add(1)
 					return nil
 				},
-				openChannel: func() (amqpChannel, error) {
+				openChannel: func() (publishChannel, error) {
 					h.openCalls.Add(1)
 					return &fakePublishChannel{}, nil
 				},
@@ -369,6 +407,47 @@ func TestPublisherRepair_NoRepairOnConnClosedCtxOtherErrorOrDisabled(t *testing.
 	}
 }
 
+func TestPublisherRepair_CtxExpiresDuringFirstPublishWithErrClosed_NoRepair(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch := &fakePublishChannel{closed: true}
+	ch.onPublish = func(_ context.Context, _, _ string, _ amqp.Publishing) error {
+		// El contexto vence mientras corre el primer envio y este falla con ErrClosed.
+		cancel()
+		return amqp.ErrClosed
+	}
+
+	var h *repairTestHarness
+	h = newRepairTestHarness(true, ch, &channelRepairOps{
+		isConnClosed: func() bool { return false },
+		redeclareLanes: func(_ []Lane) error {
+			h.redeclareCalls.Add(1)
+			return nil
+		},
+		openChannel: func() (publishChannel, error) {
+			h.openCalls.Add(1)
+			return &fakePublishChannel{}, nil
+		},
+		exchangeExists: func(_ string) error {
+			h.checkCalls.Add(1)
+			return nil
+		},
+	})
+
+	err := h.pub.Publish(ctx, "edugo.materials", "section.text_requested", map[string]string{"id": "ctx-during-first"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to publish message")
+	assert.ErrorIs(t, err, amqp.ErrClosed)
+
+	calls, delivered := ch.stats()
+	assert.Equal(t, 1, calls)
+	assert.Empty(t, delivered)
+	assert.Equal(t, int32(0), h.redeclareCalls.Load(), "con ctx vencido no debe redeclarar")
+	assert.Equal(t, int32(0), h.openCalls.Load(), "con ctx vencido no debe abrir canal")
+	assert.Equal(t, int32(0), h.checkCalls.Load())
+}
+
 func TestPublisherRepair_NilPublishIsNeverRepeated(t *testing.T) {
 	ch := &fakePublishChannel{}
 	ch.onPublish = func(_ context.Context, _, _ string, _ amqp.Publishing) error {
@@ -386,7 +465,7 @@ func TestPublisherRepair_NilPublishIsNeverRepeated(t *testing.T) {
 			h.redeclareCalls.Add(1)
 			return nil
 		},
-		openChannel: func() (amqpChannel, error) {
+		openChannel: func() (publishChannel, error) {
 			h.openCalls.Add(1)
 			return &fakePublishChannel{}, nil
 		},
@@ -420,7 +499,7 @@ func TestPublisherRepair_CtxExpiresDuringRepair_NoSecondPublish(t *testing.T) {
 			h.redeclareCalls.Add(1)
 			return nil
 		},
-		openChannel: func() (amqpChannel, error) {
+		openChannel: func() (publishChannel, error) {
 			h.openCalls.Add(1)
 			// El contexto vence mientras se repara el canal.
 			cancel()
@@ -457,7 +536,7 @@ func TestPublisherRepair_ConcurrentClosedChannel_SingleRepairUnderRace(t *testin
 			h.redeclareCalls.Add(1)
 			return nil
 		},
-		openChannel: func() (amqpChannel, error) {
+		openChannel: func() (publishChannel, error) {
 			h.openCalls.Add(1)
 			return repairedCh, nil
 		},

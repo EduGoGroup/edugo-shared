@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,8 +24,9 @@ import (
 const laneTestTimeout = 10 * time.Second
 
 type laneProbePayload struct {
-	Lane string `json:"lane"`
-	Seq  int    `json:"seq"`
+	Lane   string `json:"lane"`
+	Seq    int    `json:"seq"`
+	Marker string `json:"marker,omitempty"`
 }
 
 func cleanupEduGoLanes(t *testing.T, container *containers.RabbitMQContainer) {
@@ -70,6 +73,16 @@ func queueExistsPassive(t *testing.T, container *containers.RabbitMQContainer, q
 	return qInfo, true
 }
 
+func waitForAtLeastOneMessage(t *testing.T, container *containers.RabbitMQContainer, queue string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		qInfo, ok := queueExistsPassive(t, container, queue)
+		return ok && qInfo.Messages >= 1
+	}, laneTestTimeout, 25*time.Millisecond, "timeout esperando al menos un mensaje en %s", queue)
+}
+
+// consumeExactPayload usa Basic.Get para leer el mensaje y comprobar con un segundo Get
+// que no llego ningun duplicado a la cola.
 func consumeExactPayload(t *testing.T, container *containers.RabbitMQContainer, queue string, expected laneProbePayload) {
 	t.Helper()
 
@@ -77,30 +90,29 @@ func consumeExactPayload(t *testing.T, container *containers.RabbitMQContainer, 
 	require.NoError(t, err)
 	defer func() { _ = ch.Close() }()
 
-	deliveries, err := ch.Consume(queue, "", false, false, false, false, nil)
+	msg, ok, err := ch.Get(queue, false)
 	require.NoError(t, err)
+	require.True(t, ok, "se esperaba un mensaje en cola %s", queue)
 
-	select {
-	case msg, ok := <-deliveries:
-		require.True(t, ok, "canal de entregas cerrado antes de recibir mensaje en %s", queue)
-		var got laneProbePayload
-		require.NoError(t, json.Unmarshal(msg.Body, &got))
-		assert.Equal(t, expected, got, "payload distinto en cola %s", queue)
-		require.NoError(t, msg.Ack(false))
-	case <-time.After(laneTestTimeout):
-		t.Fatalf("timeout esperando mensaje en cola %s", queue)
+	var got laneProbePayload
+	require.NoError(t, json.Unmarshal(msg.Body, &got))
+	assert.Equal(t, expected, got, "payload distinto en cola %s", queue)
+	require.NoError(t, msg.Ack(false))
+
+	extra, hasExtra, err := ch.Get(queue, false)
+	require.NoError(t, err)
+	if hasExtra {
+		_ = extra.Ack(false) //nolint:errcheck // limpiar duplicado antes de fallar
 	}
-
-	// Verificar que no llego ningun duplicado.
-	qInfo, exists := queueExistsPassive(t, container, queue)
-	require.True(t, exists)
-	assert.Equal(t, 0, qInfo.Messages, "la cola %s debe quedar vacia tras consumir el unico mensaje", queue)
+	assert.False(t, hasExtra, "no debe haber mensaje duplicado en cola %s (extra: %s)", queue, string(extra.Body))
 }
 
-// amqpTCPProxy permite cortar una conexion TCP real hacia el broker de prueba.
+// amqpTCPProxy permite cortar conexiones TCP reales hacia el broker de prueba
+// y observar cuándo entra una nueva conexión al reconectar.
 type amqpTCPProxy struct {
 	targetAddr string
 	listener   net.Listener
+	acceptedCh chan struct{}
 
 	mu     sync.Mutex
 	conns  map[net.Conn]struct{}
@@ -119,6 +131,7 @@ func newAMQPTCPProxy(t *testing.T, amqpURL string) (*amqpTCPProxy, string) {
 	p := &amqpTCPProxy{
 		targetAddr: parsed.Host,
 		listener:   ln,
+		acceptedCh: make(chan struct{}, 16),
 		conns:      make(map[net.Conn]struct{}),
 	}
 
@@ -144,8 +157,21 @@ func (p *amqpTCPProxy) serve() {
 		}
 
 		p.track(clientConn, upstreamConn)
+		select {
+		case p.acceptedCh <- struct{}{}:
+		default:
+		}
 		go p.pipe(clientConn, upstreamConn)
 		go p.pipe(upstreamConn, clientConn)
+	}
+}
+
+func (p *amqpTCPProxy) waitNextAccepted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-p.acceptedCh:
+	case <-time.After(laneTestTimeout):
+		t.Fatal("timeout esperando nueva conexion TCP en proxy")
 	}
 }
 
@@ -192,6 +218,16 @@ func (p *amqpTCPProxy) Close() {
 	p.DropActive()
 }
 
+func formatLogArgs(msg string, args ...any) string {
+	var b strings.Builder
+	b.WriteString(msg)
+	for _, a := range args {
+		b.WriteByte(' ')
+		b.WriteString(fmt.Sprint(a))
+	}
+	return b.String()
+}
+
 func TestEnsureLanes_PreventsMessageLossWithoutConsumer(t *testing.T) {
 	container, connectionString := setupRabbitContainer(t)
 	cleanupEduGoLanes(t, container)
@@ -214,7 +250,7 @@ func TestEnsureLanes_PreventsMessageLossWithoutConsumer(t *testing.T) {
 	}
 
 	for i, lane := range lanes {
-		waitForQueueMessages(t, container, lane.Queue, 1, laneTestTimeout)
+		waitForAtLeastOneMessage(t, container, lane.Queue)
 		consumeExactPayload(t, container, lane.Queue, laneProbePayload{Lane: lane.Name, Seq: i + 1})
 	}
 }
@@ -317,7 +353,7 @@ func TestEnsureLanes_ConflictingQueueIsolatesErrorAndKeepsPublishChannelAlive(t 
 	want := laneProbePayload{Lane: healthyLane.Name, Seq: 42}
 	require.NoError(t, pub.Publish(context.Background(), healthyLane.Exchange, healthyLane.RoutingKey, want))
 
-	waitForQueueMessages(t, container, healthyLane.Queue, 1, laneTestTimeout)
+	waitForAtLeastOneMessage(t, container, healthyLane.Queue)
 	consumeExactPayload(t, container, healthyLane.Queue, want)
 }
 
@@ -334,6 +370,7 @@ func TestEnsureLanes_ReconnectRestoresDeletedQueueBeforeFirstPublish(t *testing.
 	})
 	require.NoError(t, err)
 	defer func() { _ = conn.Close() }()
+	proxy.waitNextAccepted(t) // drenar la conexion inicial
 
 	lanes := EduGoLanes()
 	target := lanes[3] // section_text
@@ -362,7 +399,7 @@ func TestEnsureLanes_ReconnectRestoresDeletedQueueBeforeFirstPublish(t *testing.
 	want := laneProbePayload{Lane: target.Name, Seq: 7}
 	require.NoError(t, pub.Publish(context.Background(), target.Exchange, target.RoutingKey, want))
 
-	waitForQueueMessages(t, container, target.Queue, 1, laneTestTimeout)
+	waitForAtLeastOneMessage(t, container, target.Queue)
 	consumeExactPayload(t, container, target.Queue, want)
 }
 
@@ -379,19 +416,90 @@ func TestEnsureLanes_ListUpdatedDuringReconnectIsDeclared(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer func() { _ = conn.Close() }()
+	proxy.waitNextAccepted(t) // drenar la conexion inicial
 
 	allLanes := EduGoLanes()
 	require.NoError(t, conn.EnsureLanes(allLanes[:1]))
 
-	// Simular la ventana exacta: tras copiar la lista vieja en tryReconnect y antes de
-	// instalar la conexion nueva, otro goroutine llama a EnsureLanes con la lista ampliada.
-	var updatedOnce sync.Once
-	var updateErr error
-	conn.onReconnectLanesSnapshot = func() {
-		updatedOnce.Do(func() {
-			updateErr = conn.EnsureLanes(allLanes)
-		})
+	// Bloquear el candado de topologia para forzar contencion real entre tryReconnect y EnsureLanes.
+	conn.topoMu.Lock()
+	proxy.DropActive()
+	// Esperar a que tryReconnect ya haya hecho Dial sobre el proxy y espere topoMu.
+	proxy.waitNextAccepted(t)
+
+	ensureDone := make(chan error, 1)
+	go func() {
+		ensureDone <- conn.EnsureLanes(allLanes)
+	}()
+
+	conn.topoMu.Unlock()
+
+	select {
+	case <-conn.NotifyReconnect():
+	case <-time.After(laneTestTimeout):
+		t.Fatal("timeout esperando reconexion")
 	}
+
+	select {
+	case updateErr := <-ensureDone:
+		if updateErr != nil && !errors.Is(updateErr, amqp.ErrClosed) {
+			t.Logf("EnsureLanes durante reconexion devolvio error esperado por conexion vieja cerrada: %v", updateErr)
+		}
+	case <-time.After(laneTestTimeout):
+		t.Fatal("timeout esperando fin de EnsureLanes")
+	}
+
+	addedLane := allLanes[3] // section_text
+	_, exists := queueExistsPassive(t, container, addedLane.Queue)
+	require.True(t, exists, "la cola registrada mientras se reconectaba debe estar declarada al terminar ambos")
+
+	pub := NewPublisher(conn)
+	defer func() { _ = pub.Close() }()
+
+	want := laneProbePayload{Lane: addedLane.Name, Seq: 99}
+	require.NoError(t, pub.Publish(context.Background(), addedLane.Exchange, addedLane.RoutingKey, want))
+
+	waitForAtLeastOneMessage(t, container, addedLane.Queue)
+	consumeExactPayload(t, container, addedLane.Queue, want)
+}
+
+func TestEnsureLanes_ReconnectLogsDeclareFailureAndStillWorks(t *testing.T) {
+	container, connectionString := setupRabbitContainer(t)
+	cleanupEduGoLanes(t, container)
+	t.Cleanup(func() { cleanupEduGoLanes(t, container) })
+
+	proxy, proxyURL := newAMQPTCPProxy(t, connectionString)
+	conn, err := ConnectWithReconnect(proxyURL, ReconnectConfig{
+		Enabled:      true,
+		InitialDelay: 50 * time.Millisecond,
+		MaxDelay:     200 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	proxy.waitNextAccepted(t) // drenar la conexion inicial
+
+	var logMu sync.Mutex
+	var logs []string
+	conn.SetLogger(func(msg string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, formatLogArgs(msg, args...))
+		logMu.Unlock()
+	})
+
+	lanes := EduGoLanes()
+	conflictLane := lanes[1] // prep
+	healthyLane := lanes[3]  // section_text
+	require.NoError(t, conn.EnsureLanes(lanes))
+
+	// Sustituir una cola por otra con opciones incompatibles y borrar un carril sano.
+	deleteQueueIfExists(t, container, conflictLane.Queue)
+	deleteQueueIfExists(t, container, healthyLane.Queue)
+
+	adminCh, err := container.Channel()
+	require.NoError(t, err)
+	defer func() { _ = adminCh.Close() }()
+	_, err = adminCh.QueueDeclare(conflictLane.Queue, true, false, false, false, amqp.Table{"x-max-priority": 5})
+	require.NoError(t, err)
 
 	proxy.DropActive()
 	select {
@@ -400,22 +508,23 @@ func TestEnsureLanes_ListUpdatedDuringReconnectIsDeclared(t *testing.T) {
 		t.Fatal("timeout esperando reconexion")
 	}
 
-	// Durante el corte la conexion vieja esta cerrada, por lo que EnsureLanes puede devolver error,
-	// pero debe haber guardado la lista ampliada y tryReconnect debe haberla declarado.
-	if updateErr != nil && !errors.Is(updateErr, amqp.ErrClosed) {
-		t.Logf("EnsureLanes durante reconexion devolvio error esperado por conexion cerrada: %v", updateErr)
-	}
+	assert.False(t, conn.IsClosed(), "la conexion nueva debe quedar en uso aunque falle una declaracion")
 
-	addedLane := allLanes[3] // section_text
-	_, exists := queueExistsPassive(t, container, addedLane.Queue)
-	require.True(t, exists, "la cola registrada mientras se reconectaba debe estar declarada al reconectar")
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	assert.Contains(t, joined, conflictLane.Queue, "el log debe anotar la cola cuya declaracion fallo al reconectar")
+	assert.NotContains(t, joined, proxyURL, "el log nunca debe incluir la direccion del broker")
+
+	_, exists := queueExistsPassive(t, container, healthyLane.Queue)
+	require.True(t, exists, "el carril sano debe quedar declarado tras reconectar")
 
 	pub := NewPublisher(conn)
 	defer func() { _ = pub.Close() }()
 
-	want := laneProbePayload{Lane: addedLane.Name, Seq: 99}
-	require.NoError(t, pub.Publish(context.Background(), addedLane.Exchange, addedLane.RoutingKey, want))
+	want := laneProbePayload{Lane: healthyLane.Name, Seq: 55}
+	require.NoError(t, pub.Publish(context.Background(), healthyLane.Exchange, healthyLane.RoutingKey, want))
 
-	waitForQueueMessages(t, container, addedLane.Queue, 1, laneTestTimeout)
-	consumeExactPayload(t, container, addedLane.Queue, want)
+	waitForAtLeastOneMessage(t, container, healthyLane.Queue)
+	consumeExactPayload(t, container, healthyLane.Queue, want)
 }

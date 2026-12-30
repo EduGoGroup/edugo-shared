@@ -5,16 +5,252 @@ package rabbit
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/EduGoGroup/edugo-shared/testing/containers"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+const laneTestTimeout = 10 * time.Second
+
+type laneProbePayload struct {
+	Lane   string `json:"lane"`
+	Seq    int    `json:"seq"`
+	Marker string `json:"marker,omitempty"`
+}
+
+func cleanupEduGoLanes(t *testing.T, container *containers.RabbitMQContainer) {
+	t.Helper()
+
+	exchanges := make(map[string]struct{})
+	for _, lane := range EduGoLanes() {
+		exchanges[lane.Exchange] = struct{}{}
+		deleteQueueIfExists(t, container, lane.Queue)
+		deleteQueueIfExists(t, container, lane.DeadLetterQueue)
+	}
+	for ex := range exchanges {
+		deleteExchangeIfExists(t, container, ex)
+	}
+	deleteExchangeIfExists(t, container, "edugo_dlx")
+}
+
+func deleteQueueIfExists(t *testing.T, container *containers.RabbitMQContainer, queue string) {
+	t.Helper()
+	ch, err := container.Channel()
+	require.NoError(t, err)
+	defer func() { _ = ch.Close() }()
+	_, _ = ch.QueueDelete(queue, false, false, false) //nolint:errcheck // cleanup best-effort si no existe
+}
+
+func deleteExchangeIfExists(t *testing.T, container *containers.RabbitMQContainer, exchange string) {
+	t.Helper()
+	ch, err := container.Channel()
+	require.NoError(t, err)
+	defer func() { _ = ch.Close() }()
+	_ = ch.ExchangeDelete(exchange, false, false) //nolint:errcheck // cleanup best-effort si no existe
+}
+
+func queueExistsPassive(t *testing.T, container *containers.RabbitMQContainer, queue string) (amqp.Queue, bool) {
+	t.Helper()
+	ch, err := container.Channel()
+	require.NoError(t, err)
+	defer func() { _ = ch.Close() }()
+
+	qInfo, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil)
+	if err != nil {
+		return amqp.Queue{}, false
+	}
+	return qInfo, true
+}
+
+func waitForAtLeastOneMessage(t *testing.T, container *containers.RabbitMQContainer, queue string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		qInfo, ok := queueExistsPassive(t, container, queue)
+		return ok && qInfo.Messages >= 1
+	}, laneTestTimeout, 25*time.Millisecond, "timeout esperando al menos un mensaje en %s", queue)
+}
+
+// consumeExactPayload usa Basic.Get para leer el mensaje y comprobar con un segundo Get
+// que no llego ningun duplicado a la cola.
+func consumeExactPayload(t *testing.T, container *containers.RabbitMQContainer, queue string, expected laneProbePayload) {
+	t.Helper()
+
+	ch, err := container.Channel()
+	require.NoError(t, err)
+	defer func() { _ = ch.Close() }()
+
+	msg, ok, err := ch.Get(queue, false)
+	require.NoError(t, err)
+	require.True(t, ok, "se esperaba un mensaje en cola %s", queue)
+
+	var got laneProbePayload
+	require.NoError(t, json.Unmarshal(msg.Body, &got))
+	assert.Equal(t, expected, got, "payload distinto en cola %s", queue)
+	require.NoError(t, msg.Ack(false))
+
+	extra, hasExtra, err := ch.Get(queue, false)
+	require.NoError(t, err)
+	if hasExtra {
+		_ = extra.Ack(false) //nolint:errcheck // limpiar duplicado antes de fallar
+	}
+	assert.False(t, hasExtra, "no debe haber mensaje duplicado en cola %s (extra: %s)", queue, string(extra.Body))
+}
+
+// amqpTCPProxy permite cortar conexiones TCP reales hacia el broker de prueba
+// y observar cuándo entra una nueva conexión al reconectar.
+type amqpTCPProxy struct {
+	targetAddr string
+	listener   net.Listener
+	acceptedCh chan struct{}
+
+	mu      sync.Mutex
+	conns   map[net.Conn]struct{}
+	closed  bool
+	blockCh chan struct{}
+}
+
+func newAMQPTCPProxy(t *testing.T, amqpURL string) (*amqpTCPProxy, string) {
+	t.Helper()
+
+	parsed, err := url.Parse(amqpURL)
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	p := &amqpTCPProxy{
+		targetAddr: parsed.Host,
+		listener:   ln,
+		acceptedCh: make(chan struct{}, 16),
+		conns:      make(map[net.Conn]struct{}),
+	}
+
+	go p.serve()
+	t.Cleanup(p.Close)
+
+	proxied := *parsed
+	proxied.Host = ln.Addr().String()
+	return p, proxied.String()
+}
+
+func (p *amqpTCPProxy) serve() {
+	for {
+		clientConn, err := p.listener.Accept()
+		if err != nil {
+			return
+		}
+
+		p.mu.Lock()
+		blockCh := p.blockCh
+		p.mu.Unlock()
+		if blockCh != nil {
+			<-blockCh
+		}
+
+		upstreamConn, err := net.DialTimeout("tcp", p.targetAddr, 5*time.Second)
+		if err != nil {
+			_ = clientConn.Close()
+			continue
+		}
+
+		p.track(clientConn, upstreamConn)
+		select {
+		case p.acceptedCh <- struct{}{}:
+		default:
+		}
+		go p.pipe(clientConn, upstreamConn)
+		go p.pipe(upstreamConn, clientConn)
+	}
+}
+
+func (p *amqpTCPProxy) waitNextAccepted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-p.acceptedCh:
+	case <-time.After(laneTestTimeout):
+		t.Fatal("timeout esperando nueva conexion TCP en proxy")
+	}
+}
+
+func (p *amqpTCPProxy) track(a, b net.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		_ = a.Close()
+		_ = b.Close()
+		return
+	}
+	p.conns[a] = struct{}{}
+	p.conns[b] = struct{}{}
+}
+
+func (p *amqpTCPProxy) pipe(dst, src net.Conn) {
+	_, _ = io.Copy(dst, src) //nolint:errcheck // copia termina al cortar conexion
+	_ = dst.Close()
+	_ = src.Close()
+	p.mu.Lock()
+	delete(p.conns, dst)
+	delete(p.conns, src)
+	p.mu.Unlock()
+}
+
+func (p *amqpTCPProxy) DropActive() {
+	p.mu.Lock()
+	active := make([]net.Conn, 0, len(p.conns))
+	for c := range p.conns {
+		active = append(active, c)
+	}
+	p.mu.Unlock()
+
+	for _, c := range active {
+		_ = c.Close()
+	}
+}
+
+func (p *amqpTCPProxy) pauseAccepts() func() {
+	ch := make(chan struct{})
+	p.mu.Lock()
+	p.blockCh = ch
+	p.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			p.blockCh = nil
+			p.mu.Unlock()
+			close(ch)
+		})
+	}
+}
+
+func (p *amqpTCPProxy) Close() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	_ = p.listener.Close()
+	p.DropActive()
+}
+
+func formatLogArgs(msg string, args ...any) string {
+	var b strings.Builder
+	b.WriteString(msg)
+	for _, a := range args {
+		b.WriteByte(' ')
+		_, _ = fmt.Fprint(&b, a)
+	}
+	return b.String()
+}
 
 func waitOnCloseCh(t *testing.T, closeCh <-chan *amqp.Error) *amqp.Error {
 	t.Helper()

@@ -35,6 +35,7 @@ type Connection struct {
 	reconnectCfg ReconnectConfig
 	closeCh      chan struct{}
 	closeOnce    sync.Once
+	loopDone     chan struct{}
 	reconnectCh  chan struct{}
 	logger       func(msg string, args ...any)
 	lanes        []Lane
@@ -72,6 +73,7 @@ func ConnectWithReconnect(url string, cfg ReconnectConfig) (*Connection, error) 
 	c.reconnectCh = make(chan struct{}, 1)
 
 	if cfg.Enabled {
+		c.loopDone = make(chan struct{})
 		go c.reconnectLoop()
 	}
 
@@ -80,7 +82,14 @@ func ConnectWithReconnect(url string, cfg ReconnectConfig) (*Connection, error) 
 
 // reconnectLoop observa notificaciones de cierre de conexion y dispara la reconexion.
 func (c *Connection) reconnectLoop() {
+	if c.loopDone != nil {
+		defer close(c.loopDone)
+	}
 	for {
+		if c.isShuttingDown() {
+			return
+		}
+
 		c.mu.RLock()
 		conn := c.conn
 		c.mu.RUnlock()
@@ -88,32 +97,46 @@ func (c *Connection) reconnectLoop() {
 		if conn == nil || conn.IsClosed() {
 			// La conexion no esta disponible, intentar reconectar
 			if !c.doReconnect() {
-				// MaxAttempts agotados, salir del loop
-				c.log("reconnect loop saliendo: intentos maximos agotados")
+				if !c.isShuttingDown() {
+					c.log("reconnect loop saliendo: intentos maximos agotados")
+				}
 				return
 			}
 			continue
 		}
 
-		// Registrar notificacion de cierre
-		notifyClose := make(chan *amqp.Error, 1)
-		conn.NotifyClose(notifyClose)
-
-		select {
-		case <-c.closeCh:
+		amqpErr, shouldReconnect := c.waitForConnClose(conn)
+		if !shouldReconnect {
 			return
-		case amqpErr, ok := <-notifyClose:
-			if !ok {
-				// Canal cerrado sin error (cierre graceful)
-				return
-			}
-			c.log("conexion RabbitMQ perdida, reconectando...", "error", amqpErr)
-			if !c.doReconnect() {
-				// MaxAttempts agotados, salir del loop
-				c.log("reconnect loop saliendo: intentos maximos agotados")
-				return
-			}
 		}
+		c.log("conexion RabbitMQ perdida, reconectando...", "error", amqpErr)
+		if !c.doReconnect() {
+			if !c.isShuttingDown() {
+				c.log("reconnect loop saliendo: intentos maximos agotados")
+			}
+			return
+		}
+	}
+}
+
+// waitForConnClose espera hasta que se cierre la conexion observada o se pida Close().
+// Solo devuelve shouldReconnect=false cuando alguien llamo a Close(); si NotifyClose cierra
+// sin error (!ok) con Close() sin llamar, la conexion pudo caer antes de registrar el aviso.
+func (c *Connection) waitForConnClose(conn *amqp.Connection) (*amqp.Error, bool) {
+	notifyClose := make(chan *amqp.Error, 1)
+	conn.NotifyClose(notifyClose)
+
+	select {
+	case <-c.closeCh:
+		return nil, false
+	case amqpErr, ok := <-notifyClose:
+		if c.isShuttingDown() {
+			return nil, false
+		}
+		if !ok {
+			return nil, true
+		}
+		return amqpErr, true
 	}
 }
 

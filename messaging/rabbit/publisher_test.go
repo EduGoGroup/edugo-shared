@@ -11,9 +11,46 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EduGoGroup/edugo-shared/testing/containers"
+	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// declareCleanPublisherQueue garantiza que cada prueba empiece y acabe sin su cola en el contenedor compartido.
+func declareCleanPublisherQueue(
+	t *testing.T,
+	container *containers.RabbitMQContainer,
+	conn *Connection,
+	name string,
+	args map[string]any,
+) amqp.Queue {
+	t.Helper()
+	deleteQueueIfExists(t, container, name)
+	t.Cleanup(func() { deleteQueueIfExists(t, container, name) })
+	queue, err := conn.DeclareQueue(QueueConfig{
+		Name:       name,
+		Durable:    false,
+		AutoDelete: true,
+		Exclusive:  false,
+		Args:       args,
+	})
+	require.NoError(t, err)
+	return queue
+}
+
+// declareCleanPublisherExchange garantiza que la prueba empiece y acabe sin su intercambio en el contenedor compartido.
+func declareCleanPublisherExchange(
+	t *testing.T,
+	container *containers.RabbitMQContainer,
+	conn *Connection,
+	cfg ExchangeConfig,
+) {
+	t.Helper()
+	deleteExchangeIfExists(t, container, cfg.Name)
+	t.Cleanup(func() { deleteExchangeIfExists(t, container, cfg.Name) })
+	require.NoError(t, conn.DeclareExchange(cfg))
+}
 
 func TestNewPublisher(t *testing.T) {
 	_, connectionString := setupRabbitContainer(t)
@@ -42,18 +79,8 @@ func TestPublisher_Publish_BasicMessage(t *testing.T) {
 		Durable:    false,
 		AutoDelete: true,
 	}
-	err = conn.DeclareExchange(exchangeConfig)
-	require.NoError(t, err)
-
-	queueConfig := QueueConfig{
-		Name:       "test_publish_queue",
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args:       nil,
-	}
-	queue, err := conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherExchange(t, rabbitContainer, conn, exchangeConfig)
+	queue := declareCleanPublisherQueue(t, rabbitContainer, conn, "test_publish_queue", nil)
 
 	err = conn.BindQueue(queue.Name, "test_key", exchangeConfig.Name)
 	require.NoError(t, err)
@@ -91,15 +118,7 @@ func TestPublisher_Publish_ToDefaultExchange(t *testing.T) {
 
 	// Setup queue (no need for explicit exchange with default exchange)
 	queueName := "test_default_exchange"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args:       nil,
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, nil)
 
 	// Create publisher
 	publisher := NewPublisher(conn)
@@ -128,17 +147,9 @@ func TestPublisher_PublishWithPriority(t *testing.T) {
 
 	// Setup queue with max priority
 	queueName := "test_priority_queue"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args: map[string]any{
-			"x-max-priority": 10,
-		},
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, map[string]any{
+		"x-max-priority": 10,
+	})
 
 	// Create publisher
 	publisher := NewPublisher(conn)
@@ -227,15 +238,7 @@ func TestPublisher_Publish_MultipleMessages(t *testing.T) {
 
 	// Setup queue
 	queueName := "test_multiple_publish"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args:       nil,
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, nil)
 
 	// Create publisher
 	publisher := NewPublisher(conn)
@@ -268,15 +271,7 @@ func TestPublisher_Publish_ConcurrentPublishing(t *testing.T) {
 
 	// Setup queue
 	queueName := "test_concurrent_publish"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args:       nil,
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, nil)
 
 	// Create publisher
 	publisher := NewPublisher(conn)
@@ -322,7 +317,7 @@ func TestPublisher_Publish_ConcurrentPublishing(t *testing.T) {
 }
 
 func TestPublisher_Publish_WithContextTimeout(t *testing.T) {
-	_, connectionString := setupRabbitContainer(t)
+	rabbitContainer, connectionString := setupRabbitContainer(t)
 
 	conn, err := Connect(connectionString)
 	require.NoError(t, err)
@@ -330,15 +325,7 @@ func TestPublisher_Publish_WithContextTimeout(t *testing.T) {
 
 	// Setup queue
 	queueName := "test_context_timeout"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args:       nil,
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, nil)
 
 	publisher := NewPublisher(conn)
 	require.NotNil(t, publisher)
@@ -390,15 +377,7 @@ func TestPublisher_Publish_ComplexMessage(t *testing.T) {
 
 	// Setup queue
 	queueName := "test_complex_message"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args:       nil,
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, nil)
 
 	publisher := NewPublisher(conn)
 	require.NotNil(t, publisher)
@@ -481,15 +460,7 @@ func TestPublisher_PublishWithPriority_ZeroPriority(t *testing.T) {
 
 	// Setup queue
 	queueName := "test_zero_priority"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args:       nil,
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, nil)
 
 	publisher := NewPublisher(conn)
 	require.NotNil(t, publisher)
@@ -516,17 +487,9 @@ func TestPublisher_PublishWithPriority_MaxPriority(t *testing.T) {
 
 	// Setup queue with max priority
 	queueName := "test_max_priority"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args: map[string]any{
-			"x-max-priority": 255,
-		},
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, map[string]any{
+		"x-max-priority": 255,
+	})
 
 	publisher := NewPublisher(conn)
 	require.NotNil(t, publisher)
@@ -553,15 +516,7 @@ func TestPublisher_Publish_EmptyMessage(t *testing.T) {
 
 	// Setup queue
 	queueName := "test_empty_message"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args:       nil,
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, nil)
 
 	publisher := NewPublisher(conn)
 	require.NotNil(t, publisher)
@@ -587,15 +542,7 @@ func TestPublisher_Publish_StringMessage(t *testing.T) {
 
 	// Setup queue
 	queueName := "test_string_message"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args:       nil,
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, nil)
 
 	publisher := NewPublisher(conn)
 	require.NotNil(t, publisher)
@@ -621,15 +568,7 @@ func TestPublisher_Lifecycle(t *testing.T) {
 
 	// Setup
 	queueName := "test_publisher_lifecycle"
-	queueConfig := QueueConfig{
-		Name:       queueName,
-		Durable:    false,
-		AutoDelete: true,
-		Exclusive:  false,
-		Args:       nil,
-	}
-	_, err = conn.DeclareQueue(queueConfig)
-	require.NoError(t, err)
+	declareCleanPublisherQueue(t, rabbitContainer, conn, queueName, nil)
 
 	// Create publisher
 	publisher := NewPublisher(conn)

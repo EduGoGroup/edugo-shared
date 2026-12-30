@@ -1,8 +1,10 @@
 package rabbit
 
 import (
+	"context"
 	"testing"
 
+	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -78,4 +80,28 @@ func TestEnsureLanes_ClosedConnectionReturnsErrorWithoutPanic(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, lanes, conn.lanes, "debe recordar la lista incluso cuando la conexion esta cerrada")
 	})
+}
+
+func TestPublisherRepair_CloseDuringRepair_DoesNotInstallChannel(t *testing.T) {
+	closedCh := &fakePublishChannel{closed: true, publishErr: amqp.ErrClosed}
+	repairedCh := &fakePublishChannel{}
+
+	var h *repairTestHarness
+	h = newRepairTestHarness(true, closedCh, &channelRepairOps{
+		isConnClosed:   func() bool { return false },
+		redeclareLanes: func([]Lane) error { return nil },
+		openChannel: func() (publishChannel, error) {
+			// Alguien cierra la conexion mientras se abre el canal nuevo.
+			return repairedCh, h.conn.Close()
+		},
+		exchangeExists: func(string) error { return nil },
+	})
+
+	err := h.pub.Publish(context.Background(), "edugo.materials", "section.text_requested", map[string]string{"id": "closing"})
+	require.ErrorIs(t, err, amqp.ErrClosed)
+
+	calls, _ := repairedCh.stats()
+	assert.Equal(t, 0, calls, "tras Close() no se envia nada")
+	assert.True(t, repairedCh.IsClosed(), "el canal nuevo no debe quedar abierto")
+	assert.Same(t, closedCh, h.conn.currentPublishChannel(), "el canal nuevo no debe quedar en uso")
 }

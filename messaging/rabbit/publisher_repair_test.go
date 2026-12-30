@@ -526,7 +526,14 @@ func TestPublisherRepair_CtxExpiresDuringRepair_NoSecondPublish(t *testing.T) {
 func TestPublisherRepair_ConcurrentClosedChannel_SingleRepairUnderRace(t *testing.T) {
 	const workers = 8
 
-	closedCh := &fakePublishChannel{closed: true, publishErr: amqp.ErrClosed}
+	// Barrera: las ocho encuentran el canal cerrado antes de que ninguna lo repare.
+	var arrived sync.WaitGroup
+	arrived.Add(workers)
+	closedCh := &fakePublishChannel{closed: true, onPublish: func(context.Context, string, string, amqp.Publishing) error {
+		arrived.Done()
+		arrived.Wait()
+		return amqp.ErrClosed
+	}}
 	repairedCh := &fakePublishChannel{}
 
 	var h *repairTestHarness
@@ -546,7 +553,6 @@ func TestPublisherRepair_ConcurrentClosedChannel_SingleRepairUnderRace(t *testin
 		},
 	})
 
-	start := make(chan struct{})
 	var wg sync.WaitGroup
 	errs := make([]error, workers)
 
@@ -554,7 +560,6 @@ func TestPublisherRepair_ConcurrentClosedChannel_SingleRepairUnderRace(t *testin
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			<-start
 			errs[idx] = h.pub.Publish(
 				context.Background(),
 				"edugo.materials",
@@ -564,7 +569,6 @@ func TestPublisherRepair_ConcurrentClosedChannel_SingleRepairUnderRace(t *testin
 		}(i)
 	}
 
-	close(start)
 	wg.Wait()
 
 	for i, err := range errs {

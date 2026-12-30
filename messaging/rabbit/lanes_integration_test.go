@@ -376,7 +376,8 @@ func TestReconnectLoop_WaitForConnClose_ClosedConnReconnects(t *testing.T) {
 	require.True(t, rawConn.IsClosed())
 
 	c := &Connection{closeCh: make(chan struct{})}
-	_, shouldReconnect := c.waitForConnClose(rawConn)
+	closeErr, shouldReconnect := c.waitForConnClose(rawConn)
+	require.NotNil(t, closeErr, "el error que se anota en el log no puede ser nil")
 	assert.True(t, shouldReconnect, "con conexion ya cerrada al llamar a NotifyClose y sin Close(), debe reconectar")
 }
 

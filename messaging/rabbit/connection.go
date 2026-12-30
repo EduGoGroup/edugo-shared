@@ -134,7 +134,8 @@ func (c *Connection) waitForConnClose(conn *amqp.Connection) (*amqp.Error, bool)
 			return nil, false
 		}
 		if !ok {
-			return nil, true
+			// Nunca un *amqp.Error nil: un logger que llame a Error() entraria en panico.
+			return amqp.ErrClosed, true
 		}
 		return amqpErr, true
 	}

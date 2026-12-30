@@ -252,6 +252,9 @@ func (c *Connection) GetChannel() *amqp.Channel {
 }
 
 func (c *Connection) currentPublishChannel() publishChannel {
+	if c == nil {
+		return nil
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.channel

@@ -6,7 +6,6 @@ package rabbit
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -115,9 +114,10 @@ type amqpTCPProxy struct {
 	listener   net.Listener
 	acceptedCh chan struct{}
 
-	mu     sync.Mutex
-	conns  map[net.Conn]struct{}
-	closed bool
+	mu      sync.Mutex
+	conns   map[net.Conn]struct{}
+	closed  bool
+	blockCh chan struct{}
 }
 
 func newAMQPTCPProxy(t *testing.T, amqpURL string) (*amqpTCPProxy, string) {
@@ -149,6 +149,13 @@ func (p *amqpTCPProxy) serve() {
 		clientConn, err := p.listener.Accept()
 		if err != nil {
 			return
+		}
+
+		p.mu.Lock()
+		blockCh := p.blockCh
+		p.mu.Unlock()
+		if blockCh != nil {
+			<-blockCh
 		}
 
 		upstreamConn, err := net.DialTimeout("tcp", p.targetAddr, 5*time.Second)
@@ -208,6 +215,22 @@ func (p *amqpTCPProxy) DropActive() {
 
 	for _, c := range active {
 		_ = c.Close()
+	}
+}
+
+func (p *amqpTCPProxy) pauseAccepts() func() {
+	ch := make(chan struct{})
+	p.mu.Lock()
+	p.blockCh = ch
+	p.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			p.blockCh = nil
+			p.mu.Unlock()
+			close(ch)
+		})
 	}
 }
 
@@ -443,8 +466,8 @@ func TestEnsureLanes_ListUpdatedDuringReconnectIsDeclared(t *testing.T) {
 
 	select {
 	case updateErr := <-ensureDone:
-		if updateErr != nil && !errors.Is(updateErr, amqp.ErrClosed) {
-			t.Logf("EnsureLanes durante reconexion devolvio error esperado por conexion vieja cerrada: %v", updateErr)
+		if updateErr != nil {
+			require.ErrorIs(t, updateErr, amqp.ErrClosed, "solo se admite ErrClosed cuando EnsureLanes corre durante el corte")
 		}
 	case <-time.After(laneTestTimeout):
 		t.Fatal("timeout esperando fin de EnsureLanes")
@@ -528,4 +551,44 @@ func TestEnsureLanes_ReconnectLogsDeclareFailureAndStillWorks(t *testing.T) {
 
 	waitForAtLeastOneMessage(t, container, healthyLane.Queue)
 	consumeExactPayload(t, container, healthyLane.Queue, want)
+}
+
+func TestEnsureLanes_SavedWhileDisconnectedIsDeclaredOnReconnect(t *testing.T) {
+	container, connectionString := setupRabbitContainer(t)
+	cleanupEduGoLanes(t, container)
+	t.Cleanup(func() { cleanupEduGoLanes(t, container) })
+
+	proxy, proxyURL := newAMQPTCPProxy(t, connectionString)
+	conn, err := ConnectWithReconnect(proxyURL, ReconnectConfig{
+		Enabled:      true,
+		InitialDelay: 50 * time.Millisecond,
+		MaxDelay:     200 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	proxy.waitNextAccepted(t)
+
+	allLanes := EduGoLanes()
+	require.NoError(t, conn.EnsureLanes(allLanes[:1]))
+
+	// Pausar reconexion mientras la conexion esta cerrada para garantizar que EnsureLanes
+	// falle con ErrClosed pero conserve la lista ampliada para cuando reconecte.
+	resume := proxy.pauseAccepts()
+	defer resume()
+	proxy.DropActive()
+	require.Eventually(t, conn.IsClosed, laneTestTimeout, 10*time.Millisecond)
+
+	err = conn.EnsureLanes(allLanes)
+	require.ErrorIs(t, err, amqp.ErrClosed)
+
+	resume()
+	select {
+	case <-conn.NotifyReconnect():
+	case <-time.After(laneTestTimeout):
+		t.Fatal("timeout esperando reconexion tras guardar lista en desconexion")
+	}
+
+	target := allLanes[3] // section_text
+	_, exists := queueExistsPassive(t, container, target.Queue)
+	require.True(t, exists, "la cola guardada mientras estaba desconectado debe declararse al reconectar")
 }

@@ -73,7 +73,9 @@ func TestEnsureLanes_ClosedConnectionReturnsErrorWithoutPanic(t *testing.T) {
 		conn := &Connection{
 			closeCh: make(chan struct{}),
 		}
-		err := conn.EnsureLanes(EduGoLanes())
+		lanes := EduGoLanes()
+		err := conn.EnsureLanes(lanes)
 		require.Error(t, err)
+		assert.Equal(t, lanes, conn.lanes, "debe recordar la lista incluso cuando la conexion esta cerrada")
 	})
 }

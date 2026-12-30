@@ -1,24 +1,44 @@
 package rabbit
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
+// publishChannel abstrae el canal de publicacion para permitir dobles en pruebas sin Docker.
+type publishChannel interface {
+	PublishWithContext(ctx context.Context, exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error
+	IsClosed() bool
+	Close() error
+}
+
+// channelRepairOps permite sustituir las operaciones de broker en pruebas unitarias de reparacion.
+type channelRepairOps struct {
+	isConnClosed   func() bool
+	redeclareLanes func(lanes []Lane) error
+	openChannel    func() (publishChannel, error)
+	exchangeExists func(exchange string) error
+}
+
 // Connection encapsula la conexion a RabbitMQ
 type Connection struct {
 	conn         *amqp.Connection
-	channel      *amqp.Channel
+	channel      publishChannel
 	url          string
 	mu           sync.RWMutex
+	topoMu       sync.Mutex // orden estricto: topoMu antes que mu; mu nunca se retiene en I/O
 	reconnectCfg ReconnectConfig
 	closeCh      chan struct{}
 	closeOnce    sync.Once
 	reconnectCh  chan struct{}
 	logger       func(msg string, args ...any)
+	lanes        []Lane
+	repairOps    *channelRepairOps
 }
 
 // Connect establece una conexion a RabbitMQ
@@ -142,20 +162,38 @@ func (c *Connection) tryReconnect(attempt int) bool {
 		return false
 	}
 
-	// Verificar closeCh antes de asignar para evitar race con Close()
-	select {
-	case <-c.closeCh:
-		// La conexion fue cerrada mientras reconectabamos, limpiar recursos nuevos
+	c.topoMu.Lock()
+	if c.isShuttingDown() {
+		c.topoMu.Unlock()
 		_ = ch.Close()   //nolint:errcheck // cleanup de recursos huerfanos
 		_ = conn.Close() //nolint:errcheck // cleanup de recursos huerfanos
 		return false
-	default:
 	}
 
+	c.mu.RLock()
+	lanes := slices.Clone(c.lanes)
+	c.mu.RUnlock()
+
+	// Declarar topologia sobre la conexion nueva antes de ponerla en uso; un fallo se anota y no frena.
+	if len(lanes) > 0 {
+		if err := declareLanesOnConn(conn, lanes); err != nil {
+			c.log("error al redeclarar colas tras reconexion RabbitMQ", "error", err)
+		}
+	}
+
+	// Revalidar closeCh dentro de mu para no instalar recursos tras Close().
 	c.mu.Lock()
+	if c.isShuttingDown() {
+		c.mu.Unlock()
+		c.topoMu.Unlock()
+		_ = ch.Close()   //nolint:errcheck // cleanup de recursos huerfanos
+		_ = conn.Close() //nolint:errcheck // cleanup de recursos huerfanos
+		return false
+	}
 	c.conn = conn
 	c.channel = ch
 	c.mu.Unlock()
+	c.topoMu.Unlock()
 
 	c.log("RabbitMQ reconectado exitosamente", "attempt", attempt)
 
@@ -207,7 +245,126 @@ func (c *Connection) SetLogger(logger func(msg string, args ...any)) {
 func (c *Connection) GetChannel() *amqp.Channel {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if ch, ok := c.channel.(*amqp.Channel); ok {
+		return ch
+	}
+	return nil
+}
+
+func (c *Connection) currentPublishChannel() publishChannel {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.channel
+}
+
+func (c *Connection) isShuttingDown() bool {
+	if c.closeCh == nil {
+		return false
+	}
+	select {
+	case <-c.closeCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Connection) canRepairChannel() bool {
+	return c != nil && c.reconnectCfg.Enabled
+}
+
+func (c *Connection) isConnClosedForRepair() bool {
+	if c == nil {
+		return true
+	}
+	if c.repairOps != nil {
+		return c.repairOps.isConnClosed()
+	}
+	return c.IsClosed()
+}
+
+// repairPublishChannel redeclara los carriles, reabre el canal de publicacion si sigue cerrado
+// y comprueba que el intercambio destino exista sin tocar el canal recien abierto.
+func (c *Connection) repairPublishChannel(failed publishChannel, exchange, routingKey string) (publishChannel, error) {
+	c.topoMu.Lock()
+	defer c.topoMu.Unlock()
+
+	if c.isShuttingDown() || c.isConnClosedForRepair() {
+		return nil, amqp.ErrClosed
+	}
+
+	c.mu.RLock()
+	conn := c.conn
+	curCh := c.channel
+	lanes := slices.Clone(c.lanes)
+	c.mu.RUnlock()
+
+	// Solo una goroutine redeclara y reabre cuando varias encuentran el mismo canal cerrado.
+	if curCh == failed || curCh == nil || curCh.IsClosed() {
+		if len(lanes) > 0 {
+			if err := c.redeclareLanesForRepair(conn, lanes); err != nil {
+				c.log("error al redeclarar colas durante reparacion de canal RabbitMQ", "error", err)
+			}
+		}
+
+		newCh, err := c.openChannelForRepair(conn)
+		if err != nil {
+			c.log("no se pudo reabrir canal RabbitMQ", "exchange", exchange, "routing_key", routingKey, "error", err)
+			return nil, err
+		}
+
+		c.mu.Lock()
+		if c.isShuttingDown() {
+			c.mu.Unlock()
+			_ = newCh.Close() //nolint:errcheck // cleanup si Close() corrio durante la reparacion
+			return nil, amqp.ErrClosed
+		}
+		c.channel = newCh
+		curCh = newCh
+		c.mu.Unlock()
+
+		c.log("canal RabbitMQ reabierto", "exchange", exchange, "routing_key", routingKey)
+	}
+
+	if exchange != "" {
+		if err := c.checkExchangeForRepair(conn, exchange); err != nil {
+			c.log("intercambio RabbitMQ no existe tras reabrir canal", "exchange", exchange, "routing_key", routingKey, "error", err)
+			return nil, err
+		}
+	}
+
+	return curCh, nil
+}
+
+func (c *Connection) redeclareLanesForRepair(conn *amqp.Connection, lanes []Lane) error {
+	if c.repairOps != nil {
+		return c.repairOps.redeclareLanes(lanes)
+	}
+	return declareLanesOnConn(conn, lanes)
+}
+
+func (c *Connection) openChannelForRepair(conn *amqp.Connection) (publishChannel, error) {
+	if c.repairOps != nil {
+		return c.repairOps.openChannel()
+	}
+	return conn.Channel()
+}
+
+func (c *Connection) checkExchangeForRepair(conn *amqp.Connection, exchange string) error {
+	if c.repairOps != nil {
+		return c.repairOps.exchangeExists(exchange)
+	}
+	return checkExchangeExists(conn, exchange)
+}
+
+// checkExchangeExists valida en un canal temporal para que un 404 no cierre el canal de publicacion.
+func checkExchangeExists(conn *amqp.Connection, exchange string) error {
+	ch, err := conn.Channel()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ch.Close() }() //nolint:errcheck // cierre de canal temporal de comprobacion
+	return ch.ExchangeDeclarePassive(exchange, "topic", true, false, false, false, nil)
 }
 
 // GetConnection retorna la conexion de RabbitMQ de forma segura para concurrencia.

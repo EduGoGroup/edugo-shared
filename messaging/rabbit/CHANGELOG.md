@@ -4,6 +4,31 @@ Todos los cambios relevantes de `github.com/EduGoGroup/edugo-shared/messaging/ra
 
 ## [Unreleased]
 
+## [0.900.3] - 2026-12-30
+
+### Added
+- `Lane`, `EduGoLanes()` y `(*Connection).EnsureLanes(lanes []Lane) error` en `lanes.go`: lista única de
+  los cuatro carriles compartidos (`review`, `prep`, `material`, `section_text`) con declaración idempotente
+  en un canal temporal por carril (exchange `topic` duradero, cola duradera con `x-max-priority: 10`,
+  `x-dead-letter-exchange` y `x-dead-letter-routing-key`, sin crear la DLQ) y recuerdo de la lista para
+  repetirla automáticamente al reconectar antes de poner en uso la conexión nueva.
+- Reparación automática de canal de publicación cerrado con la conexión viva en `Publish` /
+  `PublishWithPriority` (solo cuando `ReconnectConfig.Enabled` está activo): ante `amqp.ErrClosed` con
+  conexión abierta y `ctx` vigente, serializa la reparación entre goroutines concurrentes, redeclara la
+  lista recordada, reabre el canal, valida la existencia del exchange destino en un canal temporal y
+  ejecuta un único reintento (conservando `failed to publish message`, la causa y `errors.Is(err, amqp.ErrClosed)`
+  si falla).
+- Pruebas unitarias y de integración con `-race` para `EnsureLanes`, reconexión y reparación de canal
+  (`lanes_test.go`, `lanes_integration_test.go`, `publisher_repair_test.go`,
+  `publisher_repair_integration_test.go`).
+
+### Changed
+- **Qué nota quien ya usa el módulo:** no cambia ninguna firma pública existente ni el comportamiento de
+  conexiones abiertas con `Connect` (sin reconexión) ni de consumidores. Quien usa `ConnectWithReconnect`
+  y `NewPublisher` obtiene recuperación automática ante un canal cerrado con la conexión viva (anotando
+  `canal RabbitMQ reabierto` o el fallo en `SetLogger`, sin exponer cuerpo ni URL), y si llama a
+  `EnsureLanes` sus colas e intercambios se redeclaran automáticamente tras cada reconexión.
+
 ## [0.900.2] - 2026-11-25
 
 ### Fixed
